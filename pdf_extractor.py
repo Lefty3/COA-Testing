@@ -8,11 +8,14 @@ import logging
 import re
 from dataclasses import dataclass, asdict
 from typing import Any, Dict, Optional
+from urllib.parse import urlsplit
 
 import aiohttp
 from anthropic import Anthropic
 
 log = logging.getLogger(__name__)
+MAX_PDF_BYTES = 20 * 1024 * 1024
+DISCORD_ATTACHMENT_HOSTS = {"cdn.discordapp.com", "media.discordapp.net"}
 
 
 # These keys define the columns in the master spreadsheet. The bot writes rows in
@@ -84,10 +87,27 @@ class PDFExtractor:
         self._model = model
 
     async def download(self, url: str) -> bytes:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url) as r:
+        source = urlsplit(url)
+        if (
+            source.scheme != "https"
+            or source.netloc not in DISCORD_ATTACHMENT_HOSTS
+            or not source.path.startswith("/attachments/")
+        ):
+            raise ValueError("Expected a Discord attachment URL")
+        timeout = aiohttp.ClientTimeout(total=45)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(url, allow_redirects=False) as r:
                 r.raise_for_status()
-                return await r.read()
+                if r.status != 200 or (r.content_length or 0) > MAX_PDF_BYTES:
+                    raise ValueError("Attachment unavailable or too large")
+                data = bytearray()
+                async for chunk in r.content.iter_chunked(64 * 1024):
+                    data.extend(chunk)
+                    if len(data) > MAX_PDF_BYTES:
+                        raise ValueError("Attachment exceeds the upload limit")
+                if not data.startswith(b"%PDF-"):
+                    raise ValueError("Attachment is not a PDF")
+                return bytes(data)
 
     def extract(self, pdf_bytes: bytes, *, hint: Optional[str] = None) -> Dict[str, str]:
         """Sync call — wrap with asyncio.to_thread from the bot."""

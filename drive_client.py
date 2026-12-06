@@ -1,4 +1,4 @@
-"""Google Drive client: upload captured PDFs and return public shareable links.
+"""Google Drive client: upload captured PDFs using the destination folder's access.
 
 Two auth modes are supported:
 
@@ -39,12 +39,10 @@ class DriveUpload:
     """Result of a successful Drive upload."""
     file_id: str
     web_view_link: str    # human-friendly preview page (drive.google.com/file/d/.../view)
-    thumbnail_url: str    # public thumbnail (works in =IMAGE() once anyone-with-link is set)
 
 
 class DriveClient:
-    """Uploads a PDF to a Drive folder, sets anyone-with-link viewer access,
-    and returns the shareable webViewLink URL.
+    """Uploads a PDF to a Drive folder and returns the webViewLink URL.
 
     Pass *either* OAuth credentials (preferred for personal accounts) *or*
     service-account credentials (Workspace Shared Drives only).
@@ -109,9 +107,7 @@ class DriveClient:
     def upload_pdf(self, *, file_bytes: bytes, file_name: str) -> DriveUpload:
         """Upload PDF bytes to the configured Drive folder and return links.
 
-        - Sets file permission to anyone-with-link 'reader' so the URL works without login.
-        - Returns a DriveUpload with the file id, viewer URL, and thumbnail URL
-          (the thumbnail URL is suitable for =IMAGE() in Google Sheets).
+        Returns a DriveUpload with the file id and viewer URL.
 
         Raises on failure — caller decides whether to fall back.
         """
@@ -137,22 +133,7 @@ class DriveClient:
         file_id = created["id"]
         view_link = created.get("webViewLink") or f"https://drive.google.com/file/d/{file_id}/view"
 
-        # Make it viewable by anyone with the link — no login required.
-        try:
-            self._svc.permissions().create(
-                fileId=file_id,
-                body={"role": "reader", "type": "anyone"},
-                supportsAllDrives=True,
-            ).execute()
-        except Exception as e:
-            log.warning("Could not set anyone-with-link permission on %s: %s", file_name, e)
-
-        # The /thumbnail endpoint works for anyone-with-link readable files and
-        # renders an image even from a PDF (first-page preview, ~640px).
-        thumbnail_url = f"https://drive.google.com/thumbnail?id={file_id}&sz=w640"
-
         return DriveUpload(
             file_id=file_id,
             web_view_link=view_link,
-            thumbnail_url=thumbnail_url,
         )
