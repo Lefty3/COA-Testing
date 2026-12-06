@@ -152,15 +152,20 @@ class SheetsClient:
         return {(r[0], r[2]) for r in values[1:] if len(r) >= 3 and r[0] and r[2]}
 
     def append_row(self, row: Sequence[str]) -> None:
-        self._master.append_row(list(row), value_input_option="USER_ENTERED")
+        self._master.append_row(self._formula_safe_row(row), value_input_option="USER_ENTERED")
 
     def append_rows(self, rows: Sequence[Sequence[str]]) -> None:
         """Batch-append multiple rows in a single API call (much faster for sweeps)."""
         if not rows:
             return
         self._master.append_rows(
-            [list(r) for r in rows], value_input_option="USER_ENTERED"
+            [self._formula_safe_row(row) for row in rows], value_input_option="USER_ENTERED"
         )
+
+    @staticmethod
+    def _formula_safe_row(row: Sequence[str]) -> list[str]:
+        # Keep Sheets' parsing of dates and numbers, but store formulas as text.
+        return ["'" + value if value.lstrip().startswith("=") else value for value in row]
 
     # -- queries --------------------------------------------------------------------
 

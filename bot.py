@@ -49,7 +49,10 @@ class State:
                 log.warning("Could not read state %s: %s", path, e)
 
     def mark(self, attachment_id: int) -> None:
-        self.processed.add(attachment_id)
+        self.mark_many([attachment_id])
+
+    def mark_many(self, attachment_ids: Iterable[int]) -> None:
+        self.processed.update(attachment_ids)
         self._save()
 
     def seen(self, attachment_id: int) -> bool:
@@ -60,10 +63,12 @@ class State:
         self._save()
 
     def _save(self) -> None:
-        self.path.write_text(json.dumps({
+        staged = self.path.with_name(self.path.name + ".tmp")
+        staged.write_text(json.dumps({
             "processed": sorted(self.processed),
             "last_sweep": self.last_sweep,
         }, indent=2))
+        staged.replace(self.path)
 
 
 # --------------------------------------------------------------------------------------
@@ -149,8 +154,27 @@ class TestResultsBot(discord.Client):
     # -- slash commands -------------------------------------------------------------
 
     def _register_commands(self) -> None:
+        @self.tree.error
+        async def command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+            if isinstance(error, app_commands.CheckFailure):
+                await interaction.response.send_message(
+                    "Use this command in the configured server with Manage Server permission.",
+                    ephemeral=True,
+                )
+                return
+            await app_commands.CommandTree.on_error(self.tree, interaction, error)
+
+        async def can_manage_results(interaction: discord.Interaction) -> bool:
+            guild = interaction.guild
+            return (
+                guild is not None
+                and guild.get_channel(self.config.test_results_category_id) is not None
+                and interaction.permissions.manage_guild
+            )
+
         @self.tree.command(name="sweep_tests", description="Scan all channels in the Test Results category right now.")
         @app_commands.default_permissions(manage_guild=True)
+        @app_commands.check(can_manage_results)
         async def sweep_tests(interaction: discord.Interaction):
             await interaction.response.defer(thinking=True, ephemeral=True)
             try:
@@ -159,9 +183,9 @@ class TestResultsBot(discord.Client):
                     f"Sweep complete — {n} new PDF(s) captured into the spreadsheet.",
                     ephemeral=True,
                 )
-            except Exception as e:
+            except Exception:
                 log.exception("Manual sweep failed")
-                await interaction.followup.send(f"Failed: {e}", ephemeral=True)
+                await interaction.followup.send("The sweep failed. Check the bot logs.", ephemeral=True)
 
         @self.tree.command(name="test_status", description="When was the last test-results sweep?")
         async def test_status(interaction: discord.Interaction):
@@ -177,6 +201,7 @@ class TestResultsBot(discord.Client):
             description="Show what the bot can see — channels in the category, PDF counts, permissions.",
         )
         @app_commands.default_permissions(manage_guild=True)
+        @app_commands.check(can_manage_results)
         async def diagnose(interaction: discord.Interaction):
             await interaction.response.defer(thinking=True, ephemeral=True)
             lines: list[str] = []
@@ -184,60 +209,38 @@ class TestResultsBot(discord.Client):
             lines.append(f"**Ignore patterns:** `{self.config.ignore_channel_patterns or '(none)'}`")
             lines.append("")
 
-            # Walk every guild the bot is in and look up the category.
-            found_any_category = False
-            for guild in self.guilds:
-                lines.append(f"**Guild:** {guild.name} ({guild.id})")
-                cat = discord.utils.get(guild.categories, id=self.config.test_results_category_id)
-                if not cat:
-                    # Maybe the ID is a channel, not a category?
-                    maybe_channel = guild.get_channel(self.config.test_results_category_id)
-                    if maybe_channel is not None:
-                        lines.append(
-                            f"  ⚠️ ID `{self.config.test_results_category_id}` matches a **channel**, not a category: "
-                            f"#{getattr(maybe_channel, 'name', '?')} (type={type(maybe_channel).__name__}). "
-                            f"You need the category's ID, not the channel's."
-                        )
-                    else:
-                        lines.append(
-                            f"  ❌ No category or channel with ID `{self.config.test_results_category_id}` in this guild."
-                        )
-                    # List the category IDs we DO see, to help them find the right one.
-                    if guild.categories:
-                        lines.append("  Categories in this guild:")
-                        for c in guild.categories[:15]:
-                            lines.append(f"    • `{c.id}` — {c.name}")
-                    continue
+            guild = interaction.guild
+            category = guild.get_channel(self.config.test_results_category_id)
+            if not isinstance(category, discord.CategoryChannel):
+                await interaction.followup.send("The configured ID is not a category.", ephemeral=True)
+                return
 
-                found_any_category = True
-                lines.append(f"  ✅ Found category: **{cat.name}** with {len(cat.channels)} channel(s)")
-                total_pdfs = 0
-                for ch in cat.channels:
-                    if not isinstance(ch, discord.TextChannel):
-                        lines.append(f"  • #{ch.name} — skipped (not a text channel)")
-                        continue
-                    ignored = any(p.lower() in ch.name.lower() for p in self.config.ignore_channel_patterns)
-                    perms = ch.permissions_for(guild.me)
-                    can_read = perms.view_channel and perms.read_message_history
-                    pdf_count = 0
-                    if can_read and not ignored:
-                        try:
-                            async for msg in ch.history(limit=200):
-                                if not msg.attachments:
-                                    continue
-                                pdf_count += sum(1 for a in msg.attachments if a.filename.lower().endswith(".pdf"))
-                        except discord.Forbidden:
-                            can_read = False
-                    total_pdfs += pdf_count
-                    flags = []
-                    if ignored: flags.append("IGNORED")
-                    if not can_read: flags.append("NO READ PERM")
-                    flag_str = f" — {', '.join(flags)}" if flags else ""
-                    lines.append(f"  • #{ch.name} → {pdf_count} PDF(s){flag_str}")
-                lines.append(f"  **Total PDFs visible in category: {total_pdfs}**")
-
-            if not self.guilds:
-                lines.append("⚠️ The bot isn't in any guild. Re-invite using the OAuth URL.")
+            lines.append(f"**Guild:** {guild.name} ({guild.id})")
+            lines.append(f"**Category:** {category.name} ({len(category.channels)} channels)")
+            total_pdfs = 0
+            for channel in category.text_channels:
+                ignored = self._is_ignored_channel(channel)
+                perms = channel.permissions_for(guild.me)
+                can_read = perms.view_channel and perms.read_message_history
+                pdf_count = 0
+                if can_read and not ignored:
+                    try:
+                        async for message in channel.history(limit=200):
+                            pdf_count += sum(
+                                att.filename.lower().endswith(".pdf")
+                                for att in message.attachments
+                            )
+                    except discord.Forbidden:
+                        can_read = False
+                total_pdfs += pdf_count
+                flags = []
+                if ignored:
+                    flags.append("IGNORED")
+                if not can_read:
+                    flags.append("NO READ PERM")
+                flag_str = f" — {', '.join(flags)}" if flags else ""
+                lines.append(f"  • #{channel.name} → {pdf_count} PDF(s){flag_str}")
+            lines.append(f"**Total PDFs visible in category:** {total_pdfs}")
 
             msg = "\n".join(lines)
             # Discord caps interaction responses at 2000 chars — chunk if needed.
@@ -250,15 +253,17 @@ class TestResultsBot(discord.Client):
             description="Summarise all stored test results for a compound (or channel).",
         )
         @app_commands.describe(compound="Compound name or channel substring, e.g. 'tirz' or 'bpc157'")
+        @app_commands.default_permissions(manage_guild=True)
+        @app_commands.check(can_manage_results)
         async def test_query(interaction: discord.Interaction, compound: str):
             await interaction.response.defer(thinking=True, ephemeral=True)
             try:
                 rows = await asyncio.to_thread(self.sheets.query_by_compound, compound)
                 embed = _build_summary_embed(compound, rows)
                 await interaction.followup.send(embed=embed, ephemeral=True)
-            except Exception as e:
+            except Exception:
                 log.exception("test_query failed")
-                await interaction.followup.send(f"Failed: {e}", ephemeral=True)
+                await interaction.followup.send("The query failed. Check the bot logs.", ephemeral=True)
 
     # -- weekly safety-net sweep ----------------------------------------------------
 
@@ -348,15 +353,16 @@ class TestResultsBot(discord.Client):
         results = await asyncio.gather(
             *[_bound(msg, att) for msg, att in work], return_exceptions=False
         )
-        rows = [r for r in results if r is not None]
+        captured = [(att.id, row) for (_, att), row in zip(work, results) if row is not None]
 
         # Phase 3 — single batched write.
-        if rows:
-            await asyncio.to_thread(self.sheets.append_rows, rows)
-            log.info("Sweep: appended %d row(s) to sheet", len(rows))
+        if captured:
+            await asyncio.to_thread(self.sheets.append_rows, [row for _, row in captured])
+            self.state.mark_many(attachment_id for attachment_id, _ in captured)
+            log.info("Sweep: appended %d row(s) to sheet", len(captured))
 
         self.state.set_last_sweep(dt.datetime.now(dt.timezone.utc).isoformat())
-        return len(rows)
+        return len(captured)
 
     async def _process_message(self, message: discord.Message) -> int:
         """Live capture path (called from on_message). Processes one message,
@@ -380,6 +386,7 @@ class TestResultsBot(discord.Client):
             row = await self._capture_attachment(message, att)
             if row is not None:
                 await asyncio.to_thread(self.sheets.append_row, row)
+                self.state.mark(att.id)
                 captured += 1
         return captured
 
@@ -389,7 +396,7 @@ class TestResultsBot(discord.Client):
         """Download → Claude extract → Drive upload → build sheet row.
 
         Returns the row to append, or None if processing failed.
-        Marks the attachment in state.json on success so future sweeps skip it.
+        Callers record completion after saving the row.
         """
         channel_name = getattr(message.channel, "name", "")
         hint = parse_channel_name(channel_name)
@@ -425,7 +432,6 @@ class TestResultsBot(discord.Client):
                 file_name=att.filename,
             )
             row = _build_row(result, message.jump_url)
-            self.state.mark(att.id)
             log.info("Captured %s from #%s", att.filename, channel_name)
             return row
         except Exception:
